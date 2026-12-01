@@ -1,5 +1,5 @@
 /* ============================================================================
- *  NEC PC Engine / TurboGrafx-16 Emulator for ESP32 (Work in Progress)
+ *  NEC PC Engine / TurboGrafx-16 Emulator for ESP32
  *  --- TTGO VGA32 / FabGL。画面は 320x240(VGA 640x480 と同じタイミングで縦横 2 倍)、64 色 ---
  * ============================================================================
  *
