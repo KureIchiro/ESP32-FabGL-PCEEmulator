@@ -1,0 +1,19 @@
+# PC Engine Emulator for ESP32: technical notes
+
+- **Picture**: the palette holds raw VGA pixels. The lines are drawn on the other CPU core (the one that runs `loop()`, together with the sound) into a buffer in internal RAM a band (up to 24 lines) at a time, and each finished band is copied at once into FabGL's VGA line buffers (320×240, double-scanned to 640×480 at 59.94 Hz). The emulation goes on while a band is drawn; a VRAM change made just after a band can show in that band. Screens narrower than 320 dots are centred; wider ones show the middle 320 dots. When a frame starts late, its drawing is skipped (never two frames in a row). If the VGA scan overtakes the drawing, that one refresh shows a seam with the previous frame partway down the screen.
+- **Colours**: the VGA output of the TTGO VGA32 has 2 bits per colour (64 colours); the PC Engine's 3 bits per colour are reduced to the top 2.
+- **Sound**: the PSG (6 wave channels, noise on channels 5–6, DDA) is generated at 16384 Hz on the other CPU core. The emulation only queues the register writes with their time, so DDA (PCM) samples play at the time they were written. The PSG LFO is not emulated (as in pce-go).
+- **Memory**: CPU RAM, VRAM, the memory maps and the band buffer are in the ESP32's internal RAM; the ROM is in PSRAM.
+- **Controller**: the Serial1 adapter sends one byte at a time (0 = pressed; bits 0–3 = up/down/left/right, bits 4–6 = buttons 1–3, bit 7 = button 4; the other machines use bit 7 to tell player 1 from player 2).
+- **Saves**: states in `/PCE/SAVE/<ROM name>_<slot>.sta`; the sound restarts from the next note after a load. Button layout: `/PCE/PAD.CFG`.
+
+---
+
+# PC エンジン エミュレータ for ESP32: 技術的な説明
+
+- **画面**: 色の表を VGA の画素の値にしておき、ラインをもう一方の CPU コア(`loop()` のコア。音と同じ)で帯(最大 24 ライン)ごとに内部 RAM のバッファへ描き、描き終えた帯をすぐ FabGL の VGA の行バッファへ写します(320×240 を縦横 2 倍にして 640×480・59.94Hz で出す)。描いているあいだもエミュレーションは先へ進みます。帯を描いた直後の VRAM の変化が、その帯に出ることがあります。幅が 320 ドットより狭い画面は真ん中に置き、広い画面は真ん中の 320 ドットを出します。予定より遅れて始まったフレームは描画を間引きます(2 フレーム続けては飛ばしません)。描画が VGA の走査に追い越されると、そのリフレッシュだけ画面の途中に前のフレームとの継ぎ目が出ます。
+- **色**: TTGO VGA32 の VGA は 1 色 2 ビット(64 色)なので、PC エンジンの 1 色 3 ビットの上の 2 ビットを使います。
+- **音**: PSG(波形メモリの 6 チャンネル、5・6 チャンネルのノイズ、DDA)を、もう一方の CPU コアで 16384Hz で作ります。エミュレーション側はレジスタの書き込みを時刻付きで積むだけなので、DDA(PCM)も書いた時刻どおりに鳴ります。PSG の LFO は扱いません(pce-go と同じ)。
+- **メモリ**: CPU の RAM・VRAM・メモリの割り当ての表と描画の帯のバッファは ESP32 の内部 RAM、ROM は PSRAM です。
+- **コントローラ**: Serial1 のアダプタからは 1 バイトずつ届きます(0 = 押下。bit0〜3 = 上下左右、bit4〜6 = ボタン 1〜3、bit7 = ボタン 4。ほかの機種は bit7 で 1P と 2P を分けています)。
+- **セーブ**: ステートは `/PCE/SAVE/<ROM の名前>_<スロット>.sta`。読み込んだあとの音は次の音から鳴ります。ボタンの配置は `/PCE/PAD.CFG`。
