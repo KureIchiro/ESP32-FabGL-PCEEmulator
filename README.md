@@ -19,7 +19,7 @@ Like the other emulators in this collection, this sketch as a whole is distribut
 
 - **Board Manager**: ESP32 by Espressif Systems (**v2.0.5 Recommended**). **Library**: FabGL v1.0.9. **Board**: `ESP32 Dev Module` (TTGO VGA32). **Partition Scheme**: the default is fine.
 - **PSRAM** (ON = `"Enabled"`, OFF = `"Disabled"`): With PSRAM ON, a software workaround for the chip errata is built in, and the speed drops by about 20%. With PSRAM OFF, the sketch enables PSRAM by itself without the workaround; this needs an ESP32 of chip revision 3 or later, so on other revisions a PSRAM OFF build does not start.
-- **SD card pins** (near the top of the `.ino`): enable the block for your board (TTGO VGA32 = default, ORANGE ESPer, Switch Science FabGL board). On the FabGL board, add jumpers 16 → 35 and 17 → 2.
+- **SD card pins**: choose MISO / MOSI with the boot menu item `SD` (MISO 2 / MOSI 12 = TTGO VGA32 and similar boards, MISO 35 / MOSI 12 = ORANGE ESPer and similar, MISO 35 / MOSI 2 = Switch Science FabGL board and similar; SCLK 14 and CS 13 on all). The choice is kept in the ESP32 (NVS, shared by all machines) and used from the next reset. If the SD card cannot be read, a pin selection screen appears (keyboard: Left/Right, Enter = save and restart). Until pins are chosen, the pins near the top of the `.ino` are used (TTGO VGA32). On the FabGL board, add jumpers 16 → 35 and 17 → 2.
 - **EmuLauncher** (optional): copy `emu_switch.h` and `partitions.csv` from the `EmuLauncher` folder into this sketch folder (see `EmuLauncher/README.md`).
 
 ## SD Card
@@ -38,14 +38,15 @@ Like the other emulators in this collection, this sketch as a whole is distribut
 | SELECT | Space | Button 3 |
 | RUN | Enter | Button 4 |
 
-- The controller adapter must be in its 1-controller 4-button mode (player 1 only).
-- **F12**: pause / resume. **Shift + F12**: reset (back to the ROM list).
+- The controller adapter must be in its 1-controller 4-button mode. Player 2: connect a second adapter (also in 4-button mode) to GPIO34; it works in games that support the multitap. Choose the adapters in use with the boot menu item `Joystick` (NONE / 1P / 2P / 1P+2P, default 1P; kept in the ESP32 and used at once). Set it to 1P+2P to use player 2. A port that is not in use is not read, so an unconnected (floating) pin cannot press buttons. From the next start, the controller that operates the boot menu and the ROM list follows this setting too (NONE = keyboard only).
+- **F12**: pause / resume. **Shift + F12**: reset (back to the boot menu).
 - **F9 / F10 / F11**: load state slot 2 / 1 / 0. **Shift + F9 / F10 / F11**: save.
-- **ROM list**: Up/Down, PageUp/PageDown, Enter = start / open folder, BackSpace or ESC = folder up (controller: up/down, left/right = page, button 1 or 4 = Enter, button 2 = folder up). The top row swaps buttons I and II. TAB (button 3) = machine to start next (EmuLauncher only).
+- **Boot menu**: ROM (opens the ROM list), Buttons (I II / II I), Joystick (controllers in use), SD (SD card pins), Next (machine to start next, EmuLauncher only: Left/Right = choose, Enter = decide), Run. Up/Down = select, Enter = change / run (controller: up/down, left/right, button 1 or 4 = Enter).
+- **ROM list**: Up/Down, PageUp/PageDown, Enter = choose / open folder, BackSpace = folder up, ESC = folder up (in the top folder: back to the menu) (controller: left/right = page, button 1 or 4 = Enter, button 2 = ESC).
 
 ## Limitations
 
-- HuCARD only (no CD-ROM², no SuperGrafx, no Arcade Card); 2-button pad, player 1 only. No backup RAM.
+- HuCARD only (no CD-ROM², no SuperGrafx, no Arcade Card); 2-button pad, players 1 and 2. No backup RAM.
 
 ---
 
@@ -70,7 +71,7 @@ LILYGO TTGO VGA32(ESP32 + FabGL)用の PC エンジン(HuCARD)のエミュレー
 
 - **ボードマネージャ**: ESP32 by Espressif Systems(**v2.0.5 推奨**)。**ライブラリ**: FabGL v1.0.9。**ボード**: `ESP32 Dev Module`(TTGO VGA32)。**Partition Scheme**: 既定のままでかまいません。
 - **PSRAM**（ON = `"Enabled"`、OFF = `"Disabled"`）: PSRAMをONにするとソフトでのエラッタ対策が入り、20%程度速度が低下します。PSRAMをOFFにするとソフトでPSRAMを有効にし、エラッタ対策は入りません。但し、ESP32のリビジョンが3以降でないと不具合が発生するため、それ以外のリビジョンでは起動しなくしてあります。
-- **SD カードのピン**（`.ino` の先頭近く）: 使うボード(TTGO VGA32 = 既定、ORANGE ESPer、スイッチサイエンスの FabGL 開発ボード)のブロックを有効にしてください。FabGL 開発ボードでは 16 → 35、17 → 2 にジャンパしてください。
+- **SD カードのピン**: 起動メニューの「SD」で MISO / MOSI のピン番号を選びます（MISO 2・MOSI 12 = TTGO VGA32 など、MISO 35・MOSI 12 = ORANGE ESPer など、MISO 35・MOSI 2 = スイッチサイエンスの FabGL 開発ボードなど。SCLK 14・CS 13 は共通）。ESP32 の中（NVS。全機種共通）に保存し、次のリセットから使います。SD カードが読めないときはピンを選ぶ画面が出ます（キーボードの ←→、Enter = 保存して再起動）。選ぶまでは `.ino` の先頭近くのピン（TTGO VGA32）を使います。FabGL 開発ボードでは 16 → 35、17 → 2 にジャンパしてください。
 - **EmuLauncher**（使うときだけ）: `EmuLauncher` のフォルダの `emu_switch.h` と `partitions.csv` を、このスケッチのフォルダにコピーします(`EmuLauncher/README.md`)。
 
 ## SD カード
@@ -89,11 +90,12 @@ LILYGO TTGO VGA32(ESP32 + FabGL)用の PC エンジン(HuCARD)のエミュレー
 | SELECT | Space | ボタン 3 |
 | RUN | Enter | ボタン 4 |
 
-- コントローラのアダプタは 1 コン 4 ボタンのモードにしてください(1P だけ)。
-- **F12**: 一時停止 / 再開。**Shift + F12**: リセット(ROM の一覧に戻る)。
+- コントローラのアダプタは 1 コン 4 ボタンのモードにしてください。2P は、2 台目のアダプタ(これも 4 ボタンのモード)を GPIO34 につなぎます(マルチタップに対応したゲームで使えます)。使うアダプタは起動メニューの「Joystick」で選びます(NONE / 1P / 2P / 1P+2P。既定は 1P。ESP32 に保存し、すぐ効きます)。2P を使うときは 1P+2P にしてください。使わないポートは読まないので、つないでいないピンが浮いてボタンが勝手に押されることはありません。起動メニューと ROM の一覧を操作するコントローラも、次の起動からこの設定に従います(NONE ならキーボードだけ)。
+- **F12**: 一時停止 / 再開。**Shift + F12**: リセット(起動メニューに戻る)。
 - **F9 / F10 / F11**: ステートのスロット 2 / 1 / 0 を読み込む。**Shift + F9 / F10 / F11**: 保存。
-- **ROM の一覧**: ↑↓、PageUp / PageDown、Enter = 起動 / フォルダに入る、BackSpace か ESC = 上のフォルダ(コントローラは上下、左右 = ページ、ボタン 1 か 4 = Enter、ボタン 2 = 上のフォルダ)。いちばん上の行でボタン I・II を入れ替えます。TAB(ボタン 3)= 次に起動する機種(EmuLauncher を使うときだけ)。
+- **起動メニュー**: ROM（ROM の一覧を開く）、Buttons（ボタンの配置 I II / II I）、Joystick（使うコントローラ）、SD（SD カードのピン）、Next（次に起動する機種。EmuLauncher を使うときだけ。←→ で選び Enter で決める）、Run。↑↓ = 選択、Enter = 変更 / 実行(コントローラは上下・左右、ボタン 1 か 4 = Enter)。
+- **ROM の一覧**: ↑↓、PageUp / PageDown、Enter = 選ぶ / フォルダに入る、BackSpace = 上のフォルダ、ESC = 上のフォルダ(いちばん上のフォルダではメニューに戻る)(コントローラは左右 = ページ、ボタン 1 か 4 = Enter、ボタン 2 = ESC)。
 
 ## できないこと
 
-- HuCARD だけです(CD-ROM²・スーパーグラフィックス・アーケードカードには対応していません)。2 ボタンのパッド、1P だけです。バックアップ RAM には対応していません。
+- HuCARD だけです(CD-ROM²・スーパーグラフィックス・アーケードカードには対応していません)。2 ボタンのパッド、1P と 2P です。バックアップ RAM には対応していません。

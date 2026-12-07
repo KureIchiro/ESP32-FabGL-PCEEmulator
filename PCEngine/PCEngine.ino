@@ -49,16 +49,21 @@
  *  ・待っている割込みは、ラインの最初の 1 命令を実行してから受け付ける(h6280.c)。割込みを許したままステータスで
  *    垂直帰線を待つゲームで、いつも割込みの処理が先にステータスを読んで消してしまい、止まっていた
  *    (Dungeon Explorer のタイトルで I を押したあと)。実機ではどちらが先に読むかは毎回違い、数フレームで抜ける
+ *  2026-12-07 足した。
+ *  ・2P のコントローラ: GPIO34(JOY2_RX)に 2 台目のアダプタをつなぐと、マルチタップ(pce-go が常に扱う)の 2 番目の
+ *    パッドになる(Serial2)。2P はマルチタップに対応したゲームで使える
+ *  ・起動メニューの Joystick: 使うコントローラを NONE / 1P / 2P / 1P+2P から選ぶ(既定 1P。ESP32 の NVS に保存し、
+ *    すぐ効く)。使わないポートは読まないので、つないでいないピンが浮いて勝手に押されることがない
  *
  * 【必要なファイル（SDカード）】
- *  /PCE/ROM の .pce : HuCARD の ROM(フォルダに分けてもよい)。起動すると一覧が出る
+ *  /PCE/ROM の .pce : HuCARD の ROM(フォルダに分けてもよい)。起動メニューの ROM で選ぶ
  *
  * 【操作】
  *  キーボード: ↑↓←→ = 方向、Z = I、X = II、Space = SELECT、Enter = RUN(方向と I・II は MARK III 版と同じ)
- *  コントローラ(Serial1。1P 専用・4 ボタン): 方向、ボタン1 = I、ボタン2 = II、ボタン3 = SELECT(MODE)、ボタン4 = RUN(START)
- *  F12: 一時停止 / 再開。Shift+F12: リセット(ESP32 ごと。ROM の一覧に戻る)
+ *  コントローラ(4 ボタン。Serial1 = 1P、GPIO34 の Serial2 = 2P): 方向、ボタン1 = I、ボタン2 = II、ボタン3 = SELECT(MODE)、ボタン4 = RUN(START)
+ *  F12: 一時停止 / 再開。Shift+F12: リセット(ESP32 ごと。起動メニューに戻る)
  *  F9 / F10 / F11: ステートのスロット 2 / 1 / 0 を読み込む。Shift+F9 / F10 / F11: 保存
- *  ROM の一覧で TAB / ボタン3: 次に起動する機種(EmuLauncher を使うときだけ)
+ *  起動メニュー(2026-12-07): ROM / Buttons(ボタンの配置) / Joystick(使うコントローラ) / SD(SD のピン) / Next(次に起動する機種。EmuLauncher を使うときだけ) / Run
  * ============================================================================
  */
 
@@ -77,6 +82,7 @@
 #define EMU_SWITCH 0
 #endif
 #include <fabgl.h>
+#include "emu_settings.h"
 #include <vector>
 #include <algorithm>
 #include "soc/rtc_wdt.h"
@@ -141,19 +147,41 @@ static volatile bool isPaused = false;
 static volatile bool cpuStopped = false;
 static volatile bool frameReady = false;
 static uint8_t *vpRows[SCREEN_H];
+#ifndef JOY2_RX
+#define JOY2_RX 34
+#endif
 static volatile uint8_t joyBits = 0xFF;
+static volatile uint8_t joyBits2 = 0xFF;
+static uint8_t padMode = 1;
+static uint8_t padMenu = 1;
+static const char *const PAD_NAME[4] = { "NONE", "1P", "2P", "1P+2P" };
+static void padLoad() {
+  const int v = emuSettingGet("pad", 1);
+  padMode = padMenu = (uint8_t)(v >= 0 && v <= 3 ? v : 1);
+}
+static void padStep(int dir) {
+  const int s = (padMode + (dir < 0 ? 3 : 1)) % 4;
+  if (emuSettingPut("pad", s)) padMode = (uint8_t)s;
+}
+static uint8_t joyRead(HardwareSerial &s, bool on, bool hold, uint8_t last) {
+  uint8_t j = hold ? last : 0xFF;
+  while (s.available() > 0) j = (uint8_t)s.read();
+  return on ? j : 0xFF;
+}
 static void updateJoystick(bool hold) {
-  uint8_t j = hold ? joyBits : 0xFF;
-  while (Serial1.available() > 0) j = (uint8_t)Serial1.read();
-  joyBits = j;
+  joyBits = joyRead(Serial1, padMode & 1, hold, joyBits);
+#if JOY2_RX >= 0
+  joyBits2 = joyRead(Serial2, padMode & 2, hold, joyBits2);
+#endif
 }
 
 static int joyMenuPoll() {
   static uint8_t state = 0xFF, last = 0xFF, cand = 0xFF;
   static uint32_t lastRx = 0, repeatAt = 0;
   uint32_t now = millis();
-  while (Serial1.available() > 0) {
-    const uint8_t b = (uint8_t)Serial1.read();
+  HardwareSerial *port = (padMenu & 1) ? &Serial1 : (JOY2_RX >= 0 && (padMenu & 2)) ? &Serial2 : nullptr;
+  while (port && port->available() > 0) {
+    const uint8_t b = (uint8_t)port->read();
     if (b == cand) state = b;
     cand = b;
     lastRx = now;
@@ -209,7 +237,7 @@ static void savePadLayout() {
   f.write((uint8_t)(padSwap ? '2' : '1'));
   f.close();
 }
-static const char *padLayoutLabel() { return padSwap ? "BUTTON 1 2 = II I  (ENTER: CHANGE)" : "BUTTON 1 2 = I II  (ENTER: CHANGE)"; }
+static const char *padLayoutLabel() { return padSwap ? "1 2 = II I" : "1 2 = I II"; }
 
 static void setKbdBit(uint8_t bit, bool down) {
   if (down) kbdPad |= bit;
@@ -278,9 +306,9 @@ static void updateKeyboard() {
   }
 }
 
-static void updatePad() {
-  const uint8_t j = (uint8_t)~joyBits;
-  uint8_t p = kbdPad;
+static uint8_t joyToPad(uint8_t raw) {
+  const uint8_t j = (uint8_t)~raw;
+  uint8_t p = 0;
   if (j & 0x01) p |= JOY_UP;
   if (j & 0x02) p |= JOY_DOWN;
   if (j & 0x04) p |= JOY_LEFT;
@@ -289,7 +317,13 @@ static void updatePad() {
   if (j & 0x20) p |= padSwap ? JOY_A : JOY_B;
   if (j & 0x40) p |= JOY_SELECT;
   if (j & 0x80) p |= JOY_RUN;
-  pce_pad = p;
+  return p;
+}
+static void updatePad() {
+  pce_pad = kbdPad | joyToPad(joyBits);
+#if JOY2_RX >= 0
+  pce_pad2 = joyToPad(joyBits2);
+#endif
 }
 
 static void showStatus(const char *msg) {
@@ -341,25 +375,26 @@ static void listRoms(const String &path, bool canGoUp) {
 static int emuNext = -1;
 #endif
 
-static String selectRom() {
+static String selectRom(const String &current) {
   String sub = "", want = "";
+  if (current.startsWith(PCE_ROM_DIR "/")) {
+    String rel = current.substring(strlen(PCE_ROM_DIR) + 1);
+    int p = rel.lastIndexOf('/');
+    sub = p >= 0 ? rel.substring(0, p) : "";
+    want = rel.substring(p + 1);
+  }
   canvas->selectFont(&fabgl::FONT_8x8);
   auto kb = PS2Controller.keyboard();
   const int visible = 24;
-  loadPadLayout();
-#if EMU_SWITCH
-  emuNext = emuNextInit("PCE");
-#endif
 
   for (;;) {
     String path = String(PCE_ROM_DIR) + (sub == "" ? "" : "/" + sub);
     listRoms(path, sub != "");
     if (romItems.empty() && sub != "") { sub = ""; want = ""; continue; }
     const bool noRom = romItems.empty();
-    if (sub == "") romItems.insert(romItems.begin(), RomItem{ "", 3 });
-    int cursor = (sub == "" && romItems.size() > 1) ? 1 : 0;
+    int cursor = 0;
     for (int i = 0; i < (int)romItems.size(); i++)
-      if (romItems[i].kind != 3 && romItems[i].name == want) { cursor = i; break; }
+      if (romItems[i].name == want) { cursor = i; break; }
     bool isBreak = false, isE0 = false, changeDir = false;
     int shownTop = -1, shownCursor = -1, listTop = 0;
 
@@ -369,24 +404,12 @@ static String selectRom() {
       canvas->fillRectangle(0, y, SCREEN_W - 1, y + 7);
       if (idx < 0 || idx >= (int)romItems.size()) return;
       const RomItem &it = romItems[idx];
-      String label = it.kind == 3 ? String(padLayoutLabel()) : it.kind == 2 ? it.name : it.name + "/";
+      String label = it.kind == 2 ? it.name : it.name + "/";
       if (label.length() > 38) label = label.substring(0, 37) + "~";
       canvas->setPenColor(idx == cursor ? fabgl::Color::BrightYellow
-                          : it.kind == 3 ? fabgl::Color::BrightGreen
                           : it.kind == 2 ? fabgl::Color::BrightWhite : fabgl::Color::BrightCyan);
       canvas->drawText(8, y, label.c_str());
     };
-#if EMU_SWITCH
-    auto drawNext = [&]() {
-      char m[48], line[64];
-      emuNextLabel(emuNext, "PCE", m, sizeof(m));
-      snprintf(line, sizeof(line), "TAB/C: NEXT = %s", m);
-      canvas->setBrushColor(fabgl::Color::Blue);
-      canvas->fillRectangle(0, 228, SCREEN_W - 1, 235);
-      canvas->setPenColor(fabgl::Color::BrightCyan);
-      canvas->drawText(8, 228, line);
-    };
-#endif
     auto draw = [&]() {
       if (cursor < listTop) listTop = cursor;
       if (cursor >= listTop + visible) listTop = cursor - visible + 1;
@@ -396,7 +419,7 @@ static String selectRom() {
         canvas->clear();
         canvas->setPenColor(fabgl::Color::White);
         canvas->drawText(8, 4, "PC ENGINE  SELECT A ROM");
-        canvas->drawText(8, 12, "ENTER:OK  BS:UP  (JOY: 1=OK 2=UP)");
+        canvas->drawText(8, 12, "ENTER:OK  ESC:BACK  (JOY: 1=OK 2=BACK)");
         String shown = path + "/";
         if (shown.length() > 38) shown = "..." + shown.substring(shown.length() - 35);
         canvas->setPenColor(fabgl::Color::Cyan);
@@ -405,9 +428,6 @@ static String selectRom() {
           canvas->setPenColor(fabgl::Color::BrightRed);
           canvas->drawText(8, 40, "NO ROM IN " PCE_ROM_DIR);
         }
-#if EMU_SWITCH
-        drawNext();
-#endif
       }
       if (shownTop < 0 || top != shownTop) {
         for (int i = 0; i < visible; i++) drawItem(top + i, top);
@@ -433,18 +453,13 @@ static String selectRom() {
           else if (sc == 0x72 && isE0) { if (cursor < n - 1) cursor++; draw(); }
           else if (sc == 0x7D && isE0) { cursor = cursor - visible < 0 ? 0 : cursor - visible; draw(); }
           else if (sc == 0x7A && isE0) { cursor = cursor + visible >= n ? n - 1 : cursor + visible; if (cursor < 0) cursor = 0; draw(); }
-#if EMU_SWITCH
-          else if (sc == 0x0D) { emuNext = emuNextCycle(emuNext, "PCE"); drawNext(); }
-#endif
-          else if (n > 0 && ((sc == 0x66 || sc == 0x76) && sub != "")) {
+          else if ((sc == 0x66 || sc == 0x76) && sub != "") {
             int p = sub.lastIndexOf('/');
             want = p >= 0 ? sub.substring(p + 1) : sub;
             sub = p >= 0 ? sub.substring(0, p) : "";
             changeDir = true;
-          } else if (n > 0 && sc == 0x5A && romItems[cursor].kind == 3) {
-            padSwap = !padSwap;
-            savePadLayout();
-            drawItem(cursor, listTop);
+          } else if (sc == 0x76) {
+            return "";
           } else if (n > 0 && sc == 0x5A && romItems[cursor].kind == 0) {
             int p = sub.lastIndexOf('/');
             want = p >= 0 ? sub.substring(p + 1) : sub;
@@ -456,6 +471,126 @@ static String selectRom() {
             changeDir = true;
           } else if (n > 0 && sc == 0x5A) {
             return path + "/" + romItems[cursor].name;
+          }
+        }
+        isBreak = false; isE0 = false;
+      }
+      vTaskDelay(1);
+    }
+  }
+}
+
+static const int MENU_PAD = 2, MENU_SD = 3;
+#if EMU_SWITCH
+static const int MENU_NEXT = 4, MENU_RUN = 5;
+#else
+static const int MENU_RUN = 4;
+#endif
+
+static void bootMenu(String &rom, const char *msg) {
+  canvas->selectFont(&fabgl::FONT_8x8);
+  auto kb = PS2Controller.keyboard();
+  const int NITEMS = MENU_RUN + 1, X0 = 16, Y0 = 40, DY = 14;
+  loadPadLayout();
+#if EMU_SWITCH
+  emuNext = emuNextInit("PCE");
+#endif
+  int pos = rom == "" ? 0 : MENU_RUN;
+  bool isBreak = false, isE0 = false, full = true;
+  char shown[MENU_RUN + 3][52];
+  for (;;) {
+    if (full) {
+      canvas->setBrushColor(fabgl::Color::Blue);
+      canvas->clear();
+      canvas->setPenColor(fabgl::Color::BrightWhite);
+      canvas->drawText(X0, 12, "PC ENGINE  BOOT MENU");
+      memset(shown, 0, sizeof(shown));
+      full = false;
+    }
+    for (int i = 0; i < NITEMS; i++) {
+      char line[48];
+      if (i == 0) {
+        String name = rom.substring(rom.lastIndexOf('/') + 1);
+        if (name.length() > 28) name = name.substring(0, 27) + "~";
+        snprintf(line, sizeof(line), "ROM     : %s", name.c_str());
+      } else if (i == 1) {
+        snprintf(line, sizeof(line), "Buttons : %s", padLayoutLabel());
+      } else if (i == MENU_PAD) {
+        snprintf(line, sizeof(line), "Joystick: %s", PAD_NAME[padMode]);
+      } else if (i == MENU_SD) {
+        char m[29];
+        emuSdLabel(m, sizeof(m));
+        snprintf(line, sizeof(line), "SD      : %s", m);
+#if EMU_SWITCH
+      } else if (i == MENU_NEXT) {
+        char m[29];
+        emuNextLabel(emuNext, "PCE", m, sizeof(m));
+        snprintf(line, sizeof(line), "Next    : %s", m);
+#endif
+      } else {
+        snprintf(line, sizeof(line), "Run");
+      }
+      char s[52];
+      snprintf(s, sizeof(s), "%c%s", i == pos ? 'S' : 'N', line);
+      if (strcmp(s, shown[i]) == 0) continue;
+      strcpy(shown[i], s);
+      const int y = Y0 + i * DY;
+      canvas->setBrushColor(i == pos ? fabgl::Color::BrightWhite : fabgl::Color::Blue);
+      canvas->fillRectangle(X0 - 4, y - 3, SCREEN_W - 1, y + 9);
+      canvas->setPenColor(i == pos ? fabgl::Color::Blue : fabgl::Color::BrightWhite);
+      canvas->drawText(X0, y, line);
+    }
+    const char *help =
+      pos == MENU_PAD ? "LEFT/RIGHT:CHANGE" :
+      pos == MENU_SD ? "LEFT/RIGHT:CHANGE (AFTER RESET)" :
+#if EMU_SWITCH
+      pos == MENU_NEXT ? "LEFT/RIGHT:SELECT ENTER:DECIDE" :
+#endif
+      "UP/DOWN:SELECT ENTER:CHANGE/RUN";
+    const char *texts[2] = { help, msg ? msg : "" };
+    for (int k = 0; k < 2; k++) {
+      if (strcmp(texts[k], shown[NITEMS + k]) == 0) continue;
+      snprintf(shown[NITEMS + k], sizeof(shown[0]), "%s", texts[k]);
+      const int y = k ? SCREEN_H - 20 : SCREEN_H - 34;
+      canvas->setBrushColor(fabgl::Color::Blue);
+      canvas->fillRectangle(0, y - 1, SCREEN_W - 1, y + 8);
+      canvas->setPenColor(k ? fabgl::Color::BrightRed : fabgl::Color::BrightCyan);
+      canvas->drawText(X0, y, texts[k]);
+    }
+
+    bool redraw = false;
+    while (!redraw) {
+      int jsc = 0;
+      if (!kb->scancodeAvailable() && (jsc = joyMenuScancode(&isE0)) != 0) isBreak = false;
+      if (jsc || kb->scancodeAvailable()) {
+        int sc = jsc ? jsc : kb->getNextScancode(0);
+        if (sc == 0xF0) { isBreak = true; continue; }
+        if (sc == 0xE0) { isE0 = true; continue; }
+        if (!isBreak) {
+          if (sc == 0x75) { pos = (pos + NITEMS - 1) % NITEMS; redraw = true; }
+          else if (sc == 0x72) { pos = (pos + 1) % NITEMS; redraw = true; }
+          else if (pos == MENU_PAD && (sc == 0x6B || sc == 0x7D)) { padStep(-1); redraw = true; }
+          else if (pos == MENU_PAD && (sc == 0x74 || sc == 0x7A || sc == 0x5A)) { padStep(1); redraw = true; }
+          else if (pos == MENU_SD && (sc == 0x6B || sc == 0x7D)) { emuSdStep(-1); redraw = true; }
+          else if (pos == MENU_SD && (sc == 0x74 || sc == 0x7A || sc == 0x5A)) { emuSdStep(1); redraw = true; }
+#if EMU_SWITCH
+          else if (pos == MENU_NEXT && (sc == 0x6B || sc == 0x7D)) { emuNext = emuNextStep(emuNext, -1, "PCE"); redraw = true; }
+          else if (pos == MENU_NEXT && (sc == 0x74 || sc == 0x7A)) { emuNext = emuNextStep(emuNext, 1, "PCE"); redraw = true; }
+          else if (sc == 0x5A && pos == MENU_NEXT) { msg = emuNextCommit(emuNext) ? nullptr : "NEXT.TXT WRITE ERROR"; redraw = true; }
+#endif
+          else if (sc == 0x5A && pos == 0) {
+            String sel = selectRom(rom);
+            if (sel != "") { rom = sel; pos = MENU_RUN; }
+            msg = nullptr;
+            redraw = full = true;
+          } else if (sc == 0x5A && pos == 1) {
+            padSwap = !padSwap;
+            savePadLayout();
+            redraw = true;
+          } else if (sc == 0x5A && pos == MENU_RUN) {
+            if (rom != "") return;
+            msg = "SELECT A ROM FIRST";
+            redraw = true;
           }
         }
         isBreak = false; isE0 = false;
@@ -749,6 +884,9 @@ void setup() {
   PS2Controller.keyboard()->begin(GPIO_NUM_33, GPIO_NUM_32, false, false);
   PS2Controller.keyboard()->setLEDs(false, false, false);
   Serial1.begin(115200, SERIAL_8N1, 39, -1);
+#if JOY2_RX >= 0
+  Serial2.begin(115200, SERIAL_8N1, JOY2_RX, -1);
+#endif
 
   DisplayController.begin();
   DisplayController.setResolution(QVGA_320x240_60Hz);
@@ -776,25 +914,26 @@ void setup() {
   soundGenerator.setVolume(100);
   soundGenerator.play(true);
 
-  SPI.begin(SD_SCLK, SD_MISO, SD_MOSI, SD_CS);
-  if (!SD.begin(SD_CS, SPI)) haltMessage("SD CARD NOT FOUND", nullptr);
+  emuSdLoad(SD_SCLK, SD_MISO, SD_MOSI, SD_CS);
+  padLoad();
+  SPI.begin(emuSd.sclk, emuSd.miso, emuSd.mosi, emuSd.cs);
+  if (!SD.begin(emuSd.cs, SPI)) emuSdFailCanvas(canvas, PS2Controller.keyboard(), SCREEN_W);
 #if EMU_SWITCH
   emuSwitchCheck("PCE");
 #endif
   uint32_t romSize = 0;
   uint8_t *rom = nullptr;
+  String path;
+  const char *romMsg = nullptr;
   while (!rom) {
-    String path = selectRom();
+    bootMenu(path, romMsg);
     canvas->setBrushColor(fabgl::Color::Blue);
     canvas->clear();
     canvas->setPenColor(fabgl::Color::White);
     canvas->drawText(8, 16, "LOADING...");
     rom = loadRom(path, &romSize);
-    if (!rom) {
-      canvas->setPenColor(fabgl::Color::BrightRed);
-      canvas->drawText(8, 32, "ROM LOAD ERROR (MAX 4MB)");
-      delay(1500);
-    } else { Serial.printf("ROM %s: %u bytes\n", path.c_str(), (unsigned)romSize); romPath = path; }
+    if (!rom) romMsg = "ROM LOAD ERROR (MAX 4MB)";
+    else { Serial.printf("ROM %s: %u bytes\n", path.c_str(), (unsigned)romSize); romPath = path; }
   }
 
   canvas->setBrushColor(fabgl::Color::Black);

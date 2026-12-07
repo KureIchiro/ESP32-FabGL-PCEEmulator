@@ -11,6 +11,7 @@ extern "C" {
 extern volatile uint32_t pce_line_abs;
 extern uint8_t pce_vga_sync;
 extern volatile uint8_t pce_pad;
+extern volatile uint8_t pce_pad2;
 void *pce_alloc(size_t size, int internal_first);
 void pce_psg_queue(uint8_t reg, uint8_t val);
 void pce_psg_restore(void);

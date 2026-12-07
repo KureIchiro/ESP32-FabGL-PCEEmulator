@@ -16,6 +16,7 @@
 volatile uint32_t pce_line_abs = 0;
 uint8_t pce_vga_sync = 0;
 volatile uint8_t pce_pad = 0;
+volatile uint8_t pce_pad2 = 0;
 
 void *pce_alloc(size_t size, int internal_first)
 {
@@ -71,13 +72,15 @@ uint8_t pce_bg_pix(void) { return PCE.Palette[0]; }
 void pce_frame(void)
 {
 	PCE.Joypad.regs[0] = pce_pad;
+	PCE.Joypad.regs[1] = pce_pad2;
 	pce_run();
 }
 
 void osd_input_read(uint8_t joypads[8])
 {
 	joypads[0] = pce_pad;
-	for (int i = 1; i < 8; i++) joypads[i] = 0;
+	joypads[1] = pce_pad2;
+	for (int i = 2; i < 8; i++) joypads[i] = 0;
 }
 
 void osd_vsync(void) {}
