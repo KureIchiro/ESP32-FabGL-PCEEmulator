@@ -354,4 +354,6 @@ pce_bank_set(uint8_t P, uint8_t V)
 	PCE.MMR[P] = V;
 	PageR[P] = (PCE.MemoryMapR[V] == PCE.IOAREA) ? (PCE.IOAREA) : (PCE.MemoryMapR[V] - P * 0x2000);
 	PageW[P] = (PCE.MemoryMapW[V] == PCE.IOAREA) ? (PCE.IOAREA) : (PCE.MemoryMapW[V] - P * 0x2000);
+	H6280_FAST->rd[P] = (PageR[P] == PCE.IOAREA) ? NULL : PageR[P];
+	H6280_FAST->wr[P] = (PageW[P] == PCE.IOAREA) ? NULL : PageW[P];
 }

@@ -28,6 +28,35 @@ typedef struct
 	uint32_t halted;
 } h6280_t;
 
+/* 2026-12-22 (GPLv3 section 5a) PCEngine for TTGO VGA32: what the run loop (h6280_run in h6280.c) keeps between two
+   opcodes. It lies right before PCE.RAM (pce_init), so that one register reaches it, the zero page and the stack.
+   PC, A, X, Y, P and S of h6280_t are only right after h6280_regs_out(). */
+typedef struct
+{
+	const uint8_t *rd[8];
+	uint8_t *wr[8];
+	uint32_t nz;
+	uint32_t changed;
+	const uint8_t *code_b;
+	const uint8_t *code_s;
+	const uint8_t *code_e;
+	int32_t limit;
+	uint8_t x, y, sp, c;
+	uint8_t p;
+	uint8_t v;
+	uint8_t a;
+	uint8_t io_seen;
+	const uint8_t *lp_ip;
+	uint32_t lp_nz, lp_xysc, lp_a, lp_stamp;
+	uint32_t total;
+	uint16_t pc;
+} h6280_fast_t;
+
+#define H6280_FAST ((h6280_fast_t *)(void *)PCE.RAM - 1)
+
+void h6280_regs_out(void);
+void h6280_regs_in(void);
+
 // CPU Flags:
 #define FL_N       0x80
 #define FL_V       0x40

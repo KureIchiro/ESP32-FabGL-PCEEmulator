@@ -100,7 +100,12 @@ pce_reset(bool hard)
 int
 pce_init(void)
 {
-	PCE.RAM = pce_alloc(0x2000, 1);
+	/* 2026-12-22 (GPLv3 section 5a) PCEngine for TTGO VGA32: the state of the CPU's run loop lies before the RAM */
+	h6280_fast_t *fast = pce_alloc(sizeof(h6280_fast_t) + 0x2000, 1);
+	if (fast) {
+		memset(fast, 0, sizeof(*fast));
+		PCE.RAM = (uint8_t *)(fast + 1);
+	}
 	PCE.VRAM = pce_alloc(0x10000, 1);
 	PCE.NULLRAM = pce_alloc(0x2000, 1);
 	PCE.IOAREA = PCE.NULLRAM + 4;
@@ -136,7 +141,8 @@ pce_init(void)
 void
 pce_term(void)
 {
-	free(PCE.RAM);
+	if (PCE.RAM)
+		free(H6280_FAST);
 	PCE.RAM = NULL;
 	free(PCE.VRAM);
 	PCE.VRAM = NULL;
@@ -456,6 +462,7 @@ vdc_write(unsigned A, uint8_t V)
 
 		case VWR:                           // VRAM Write Register
 			// I am not 100% sure if MAWR should wrap instead, eg IO_VDC_REG[MAWR].W & 0x7FFF
+			gfx_vram_write();
 			if (IO_VDC_REG[MAWR].W < 0x8000) {
 				PCE.VRAM[IO_VDC_REG[MAWR].W] = (V << 8) | IO_VDC_REG_ACTIVE.B.l;
 			}
@@ -534,6 +541,7 @@ vdc_write(unsigned A, uint8_t V)
 			int src_inc = (IO_VDC_REG[DCR].W & 8) ? -1 : 1;
 			int dst_inc = (IO_VDC_REG[DCR].W & 4) ? -1 : 1;
 
+			gfx_vram_write();
 			while (IO_VDC_REG[LENR].W != 0xFFFF) {
 				if (IO_VDC_REG[DISTR].W < 0x8000) {
 					PCE.VRAM[IO_VDC_REG[DISTR].W] = PCE.VRAM[IO_VDC_REG[SOUR].W];

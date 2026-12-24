@@ -396,6 +396,7 @@ LoadState(const char *name)
 
 	for (int i = 0; i < 8; i++)
 		pce_bank_set(i, PCE.MMR[i]);
+	h6280_regs_in();   /* 2026-12-22 (GPLv3 section 5a) PCEngine for TTGO VGA32 */
 
 	gfx_reset(true);
 	PCE.VDC.mode_chg = 1;
@@ -422,6 +423,7 @@ SaveState(const char *name)
 	if (fp == NULL)
 		return -1;
 
+	h6280_regs_out();   /* 2026-12-22 (GPLv3 section 5a) PCEngine for TTGO VGA32 */
 	fwrite(SAVESTATE_HEADER, sizeof(SAVESTATE_HEADER), 1, fp);
 
 	for (save_var_t *var = SaveStateVars; var->ptr; var++)

@@ -13,13 +13,13 @@
  *    the game does not change VRAM or the palette in the middle of the frame (then the band shows the
  *    state at its own time, as the real machine does, instead of the state at line 256). */
 #pragma GCC optimize("O3")
+#pragma GCC optimize("no-branch-count-reg")
 
 #include <stdlib.h>
 #include <string.h>
 #include "pce.h"
 #include "gfx.h"
-
-#define PAL(nibble) (PAL[(L >> ((nibble) * 4)) & 15])
+#include "pce_glue.h"
 
 #define V_FLIP  0x8000
 #define H_FLIP  0x0800
@@ -33,8 +33,6 @@ static struct {
 	int control;
 	int latched;
 } gfx_context;
-
-static uint8_t *framebuffer_top, *framebuffer_bottom;
 
 #ifndef PCE_BAND_RENDER
 #define PCE_BAND_RENDER 1
@@ -85,164 +83,167 @@ static render_job_t rjob;
 int pce_render_async = 0;
 volatile int pce_render_pending = 0;
 
-/*
-	Draw background tiles between two lines
-*/
-static void PCE_GFX_FAST
-draw_tiles(uint8_t *screen_buffer, int Y1, int Y2, int scroll_x, int scroll_y)
+/* 2026-12-22 (GPLv3 section 5a) PCEngine for TTGO VGA32: the band buffer and the drawing of the background are new, about
+ *  four times as fast (the same picture; the exceptions are named below).
+ *  - A line of the band buffer has room on both sides for what sticks out of the screen, and the tiles always start at the
+ *    same place in it: the fine scroll (0 to 7 dots) is where the screen starts in the line (pce_band_done copies from an
+ *    address that may be odd). So a tile is drawn as whole words, two dots with one look-up (bg_pair), its transparent dots
+ *    as well: colour 0 of the background palettes is the colour 0 of the first one (pce_writeIO).
+ *  - Only where a sprite of priority 0 lies behind the tiles in this band, the background colour, the sprite and the tiles
+ *    are drawn one over the other as before (draw_tile_over).
+ *  - Different from before: on a screen of 352 dots, a sprite of 32 dots that sticks out of the right or left edge does not
+ *    show in the line below or above any more, and of a screen wider than 352 dots the first 352 are drawn (the lines ran
+ *    into each other). */
+#define BAND_LINES  24
+#define BAND_LEFT   32
+static uint8_t band_buf[BAND_LINES * PCE_BAND_STRIDE] __attribute__((aligned(4)));
+
+static uint16_t *bg_pair;
+static uint32_t bg_pair_of[16][4];
+
+static void PCE_GFX_FAST __attribute__((noinline))
+bg_pair_make(int n, const uint8_t *pal)
 {
-	TRACE_GFX("Rendering tiles on lines %3d - %3d\tScroll: (%3d,%3d)\n", Y1, Y2, scroll_x, scroll_y);
-
-	uint32_t _bg_w[] = { 32, 64, 128, 128 };
-	uint32_t _bg_h[] = { 32, 64 };
-	const uint16_t *const vram = PCE.VRAM;
-	const uint32_t *const lut = plane_lut;
-	uint8_t *const fb_top = framebuffer_top, *const fb_bottom = framebuffer_bottom;
-
-	const uint8_t *const pal = rjob.pal;
-
-	uint32_t bg_w = _bg_w[(rjob.mwr >> 4) & 3]; // Bits 5-4 select the width
-	uint32_t bg_h = _bg_h[(rjob.mwr >> 6) & 1]; // Bit 6 selects the height
-
-	int num_tiles = rjob.screen_width / 8 + 1;
-	int x;
-	int y = Y1 + scroll_y;
-	int offset = y & 7;
-	int h = MIN(8 - offset, Y2 - Y1);
-
-	y >>= 3;
-
-	uint8_t *PP = (screen_buffer + XBUF_WIDTH * Y1) - (scroll_x & 7);
-
-	for (int line = Y1; line < Y2; y++) {
-		x = scroll_x / 8;
-		y &= bg_h - 1;
-		for (int n = 0; n < num_tiles; n++, x++, PP += 8) {
-			x &= bg_w - 1;
-
-			int no = vram[x + y * bg_w];
-
-			const uint8_t *PAL = &pal[(no >> 8) & 0x1F0];
-			const uint8_t *C = (const uint8_t*)(vram + (no & 0x7FF) * 16 + offset);
-			uint8_t *P = PP;
-
-			for (int i = 0; i < h; i++, P += XBUF_WIDTH, C += 2) {
-				uint32_t J, L;
-
-				J = C[0] | C[1] | C[16] | C[17];
-
-				if (!J)
-					continue;
-
-				if (P + 8 >= fb_bottom) {
-					MESSAGE_DEBUG("tile overflow!\n");
-					break;
-				} else if (P < fb_top) {
-					MESSAGE_DEBUG("tile underflow!\n");
-					continue;
-				}
-
-				L = lut[C[0]] | (lut[C[1]] << 1) | (lut[C[16]] << 2) | (lut[C[17]] << 3);
-
-				if (J & 0x80) P[0] = PAL(1);
-				if (J & 0x40) P[1] = PAL(3);
-				if (J & 0x20) P[2] = PAL(5);
-				if (J & 0x10) P[3] = PAL(7);
-				if (J & 0x08) P[4] = PAL(0);
-				if (J & 0x04) P[5] = PAL(2);
-				if (J & 0x02) P[6] = PAL(4);
-				if (J & 0x01) P[7] = PAL(6);
-			}
-		}
-		line += h;
-		PP += XBUF_WIDTH * h - num_tiles * 8;
-		offset = 0;
-		h = MIN(8, Y2 - line);
+	uint32_t *t = (uint32_t *)(void *)(bg_pair + n * 256);
+	uint32_t two[8];
+	for (int i = 0; i < 8; i++)
+		two[i] = pal[i * 2] | (pal[i * 2 + 1] << 16);
+	for (int right = 0; right < 16; right++) {
+		const uint32_t r = pal[right] * 0x01000100u;
+		for (int i = 0; i < 8; i++)
+			*t++ = two[i] | r;
 	}
 }
 
+static inline __attribute__((always_inline)) void
+draw_tile(uint8_t *p, const uint8_t *c, const uint16_t *pair, uint32_t back, int h)
+{
+	const uint32_t *const lut = plane_lut;
+#if defined(__XTENSA__)
+	uint32_t a, b, d, e;
+	asm volatile(
+		"loop %[h], 2f\n\t"
+		"l16ui %[a], %[c], 0\n\t"
+		"l16ui %[d], %[c], 16\n\t"
+		"addi  %[c], %[c], 2\n\t"
+		"or    %[b], %[a], %[d]\n\t"
+		"beqz  %[b], 1f\n\t"
+		"extui %[b], %[a], 8, 8\n\t"
+		"extui %[a], %[a], 0, 8\n\t"
+		"extui %[e], %[d], 8, 8\n\t"
+		"extui %[d], %[d], 0, 8\n\t"
+		"addx4 %[a], %[a], %[lut]\n\t"
+		"addx4 %[b], %[b], %[lut]\n\t"
+		"addx4 %[d], %[d], %[lut]\n\t"
+		"addx4 %[e], %[e], %[lut]\n\t"
+		"l32i  %[b], %[b], 0\n\t"
+		"l32i  %[a], %[a], 0\n\t"
+		"l32i  %[e], %[e], 0\n\t"
+		"l32i  %[d], %[d], 0\n\t"
+		"addx2 %[a], %[b], %[a]\n\t"
+		"addx2 %[d], %[e], %[d]\n\t"
+		"addx4 %[a], %[d], %[a]\n\t"
+		"extui %[b], %[a], 8, 8\n\t"
+		"extui %[d], %[a], 16, 8\n\t"
+		"extui %[e], %[a], 24, 8\n\t"
+		"extui %[a], %[a], 0, 8\n\t"
+		"addx2 %[b], %[b], %[pair]\n\t"
+		"addx2 %[a], %[a], %[pair]\n\t"
+		"addx2 %[e], %[e], %[pair]\n\t"
+		"addx2 %[d], %[d], %[pair]\n\t"
+		"l16ui %[b], %[b], 0\n\t"
+		"l16ui %[a], %[a], 0\n\t"
+		"l16ui %[e], %[e], 0\n\t"
+		"slli  %[b], %[b], 16\n\t"
+		"l16ui %[d], %[d], 0\n\t"
+		"or    %[a], %[a], %[b]\n\t"
+		"slli  %[e], %[e], 16\n\t"
+		"s32i  %[a], %[p], 0\n\t"
+		"or    %[d], %[d], %[e]\n\t"
+		"s32i  %[d], %[p], 4\n"
+		"3:\t"
+		"add   %[p], %[p], %[stride]\n"
+		"2:\t"
+		"j     4f\n"
+		"1:\t"
+		"s32i  %[back], %[p], 0\n\t"
+		"s32i  %[back], %[p], 4\n\t"
+		"j     3b\n"
+		"4:"
+		: [p] "+&a"(p), [c] "+&a"(c), [a] "=&a"(a), [b] "=&a"(b), [d] "=&a"(d), [e] "=&a"(e)
+		: [h] "a"(h), [lut] "a"(lut), [pair] "a"(pair), [back] "a"(back), [stride] "a"(PCE_BAND_STRIDE)
+		: "memory");
+#else
+	for (; h > 0; h--, c += 2, p += PCE_BAND_STRIDE) {
+		uint32_t *const o = (uint32_t *)(void *)p;
+		if (c[0] | c[1] | c[16] | c[17]) {
+			const uint32_t L = lut[c[0]] + 2 * lut[c[1]] + 4 * lut[c[16]] + 8 * lut[c[17]];
+			o[0] = pair[L & 0xFF] | (pair[(L >> 8) & 0xFF] << 16);
+			o[1] = pair[(L >> 16) & 0xFF] | (pair[L >> 24] << 16);
+		} else
+			o[0] = o[1] = back;
+	}
+#endif
+}
 
-/*
-	Draw sprite C to framebuffer P
-*/
+static void PCE_GFX_FAST __attribute__((noinline))
+draw_tile_over(uint8_t *p, const uint8_t *c, const uint8_t *pal, int h)
+{
+	const uint32_t *const lut = plane_lut;
+	for (; h > 0; h--, c += 2, p += PCE_BAND_STRIDE) {
+		uint32_t L = lut[c[0]] + 2 * lut[c[1]] + 4 * lut[c[16]] + 8 * lut[c[17]];
+		for (uint8_t *o = p; L; L >>= 4, o++)
+			if (L & 15)
+				*o = pal[L & 15];
+	}
+}
+
 static void PCE_GFX_FAST
 draw_sprite(uint8_t *P, const uint16_t *C, int height, uint32_t attr)
 {
 	const uint8_t *PAL = &rjob.pal[256 + ((attr & 0xF) << 4)];
 	const uint32_t *const lut = plane_lut;
-	uint8_t *const fb_top = framebuffer_top, *const fb_bottom = framebuffer_bottom;
-
-	bool hflip = attr & H_FLIP;
-	int inc = 1; //(attr & V_FLIP) ? -1 : 1;
+	int inc = 1;
 
 	if (attr & V_FLIP) {
 		inc = -1;
 		C = C + height - 1;
 	}
 
-	for (int i = 0; i < height; i++, C += inc, P += XBUF_WIDTH) {
-
-		uint32_t J = C[0] | C[16] | C[32] | C[48];
-		uint32_t L1, L2, L;
+	for (int i = 0; i < height; i++, C += inc, P += PCE_BAND_STRIDE) {
+		const uint32_t M0 = C[0], M1 = C[16], M2 = C[32], M3 = C[48];
+		const uint32_t J = M0 | M1 | M2 | M3;
+		uint32_t L;
 
 		if (!J)
 			continue;
 
-		// This will also need to be handled in draw_sprites... (it could adjust simply constrain the height)
-		if (P + 16 >= fb_bottom) {
-			MESSAGE_DEBUG("sprite overflow %d!\n", i);
-			break;
-		} else if (P < fb_top) {
-			MESSAGE_DEBUG("sprite underflow %d!\n", i);
-			continue;
+#define EIGHT(b) lut[(M0 >> (b)) & 0xFF] + 2 * lut[(M1 >> (b)) & 0xFF] + 4 * lut[(M2 >> (b)) & 0xFF] + 8 * lut[(M3 >> (b)) & 0xFF]
+#define DOTS8(b, x0, dir) \
+		if (((J >> (b)) & 0xFF) == 0xFF) { \
+			L = EIGHT(b); \
+			const uint8_t c0 = PAL[L & 15], c1 = PAL[(L >> 4) & 15], c2 = PAL[(L >> 8) & 15], c3 = PAL[(L >> 12) & 15]; \
+			P[(x0)] = c0; P[(x0) + (dir)] = c1; P[(x0) + (dir) * 2] = c2; P[(x0) + (dir) * 3] = c3; \
+			const uint8_t c4 = PAL[(L >> 16) & 15], c5 = PAL[(L >> 20) & 15], c6 = PAL[(L >> 24) & 15], c7 = PAL[L >> 28]; \
+			P[(x0) + (dir) * 4] = c4; P[(x0) + (dir) * 5] = c5; P[(x0) + (dir) * 6] = c6; P[(x0) + (dir) * 7] = c7; \
+		} else if ((J >> (b)) & 0xFF) { \
+			L = EIGHT(b); \
+			if (L & 0x0000000F) P[(x0)]             = PAL[L & 15]; \
+			if (L & 0x000000F0) P[(x0) + (dir)]     = PAL[(L >> 4) & 15]; \
+			if (L & 0x00000F00) P[(x0) + (dir) * 2] = PAL[(L >> 8) & 15]; \
+			if (L & 0x0000F000) P[(x0) + (dir) * 3] = PAL[(L >> 12) & 15]; \
+			if (L & 0x000F0000) P[(x0) + (dir) * 4] = PAL[(L >> 16) & 15]; \
+			if (L & 0x00F00000) P[(x0) + (dir) * 5] = PAL[(L >> 20) & 15]; \
+			if (L & 0x0F000000) P[(x0) + (dir) * 6] = PAL[(L >> 24) & 15]; \
+			if (L & 0xF0000000) P[(x0) + (dir) * 7] = PAL[L >> 28]; \
 		}
 
-		{
-			const uint32_t M0 = C[0], M1 = C[16], M2 = C[32], M3 = C[48];
-			L1 = lut[M0 & 0xFF] | (lut[M1 & 0xFF] << 1) | (lut[M2 & 0xFF] << 2) | (lut[M3 & 0xFF] << 3);
-			L2 = lut[M0 >> 8] | (lut[M1 >> 8] << 1) | (lut[M2 >> 8] << 2) | (lut[M3 >> 8] << 3);
-		}
-
-		if (hflip) {
-			L = L2;
-			if ((J & 0x8000)) P[15] = PAL(1);
-			if ((J & 0x4000)) P[14] = PAL(3);
-			if ((J & 0x2000)) P[13] = PAL(5);
-			if ((J & 0x1000)) P[12] = PAL(7);
-			if ((J & 0x0800)) P[11] = PAL(0);
-			if ((J & 0x0400)) P[10] = PAL(2);
-			if ((J & 0x0200)) P[9]  = PAL(4);
-			if ((J & 0x0100)) P[8]  = PAL(6);
-
-			L = L1;
-			if ((J & 0x80)) P[7] = PAL(1);
-			if ((J & 0x40)) P[6] = PAL(3);
-			if ((J & 0x20)) P[5] = PAL(5);
-			if ((J & 0x10)) P[4] = PAL(7);
-			if ((J & 0x08)) P[3] = PAL(0);
-			if ((J & 0x04)) P[2] = PAL(2);
-			if ((J & 0x02)) P[1] = PAL(4);
-			if ((J & 0x01)) P[0] = PAL(6);
+		if (attr & H_FLIP) {
+			DOTS8(8, 15, -1)
+			DOTS8(0, 7, -1)
 		} else {
-			L = L2;
-			if ((J & 0x8000)) P[0] = PAL(1);
-			if ((J & 0x4000)) P[1] = PAL(3);
-			if ((J & 0x2000)) P[2] = PAL(5);
-			if ((J & 0x1000)) P[3] = PAL(7);
-			if ((J & 0x0800)) P[4] = PAL(0);
-			if ((J & 0x0400)) P[5] = PAL(2);
-			if ((J & 0x0200)) P[6] = PAL(4);
-			if ((J & 0x0100)) P[7] = PAL(6);
-
-			L = L1;
-			if ((J & 0x80)) P[8]  = PAL(1);
-			if ((J & 0x40)) P[9]  = PAL(3);
-			if ((J & 0x20)) P[10] = PAL(5);
-			if ((J & 0x10)) P[11] = PAL(7);
-			if ((J & 0x08)) P[12] = PAL(0);
-			if ((J & 0x04)) P[13] = PAL(2);
-			if ((J & 0x02)) P[14] = PAL(4);
-			if ((J & 0x01)) P[15] = PAL(6);
+			DOTS8(8, 0, 1)
+			DOTS8(0, 8, 1)
 		}
 	}
 }
@@ -283,14 +284,9 @@ build_sprite_list(void)
 }
 
 
-/*
-	Draw sprites between two lines
-*/
 static void PCE_GFX_FAST // Do not inline
-draw_sprites(uint8_t *screen_buffer, int Y1, int Y2, int priority)
+draw_sprites(uint8_t *scr, int Y1, int Y2, int priority, int screen_width)
 {
-	TRACE_GFX("Rendering sprites on lines %3d - %3d\tPriority: %d\n", Y1, Y2, priority);
-
 	// NOTE: At this time we do not respect bg sprites priority over top sprites.
 	// Example: Assume that sprite #2 is priority=0 and sprite #5 is priority=1. If they
 	// overlap then sprite #5 shouldn't be drawn because #2 > #5. But currently it will.
@@ -298,7 +294,6 @@ draw_sprites(uint8_t *screen_buffer, int Y1, int Y2, int priority)
 	// We iterate sprites in reverse order because earlier sprites have
 	// higher priority and therefore must overwrite later sprites.
 
-	const int screen_width = rjob.screen_width;
 	const uint16_t *const vram = PCE.VRAM;
 	const spr_ent_t *e = priority ? &spr_list[63] : &spr_list[0];
 	const int step = priority ? -1 : 1;
@@ -309,23 +304,19 @@ draw_sprites(uint8_t *screen_buffer, int Y1, int Y2, int priority)
 		int x = e->x;
 		int cgx = (attr >> 8) & 1;
 		int cgy = (attr >> 12) & 3;
-		int no = e->no;
 
 		cgy |= cgy >> 1;
-
-		TRACE_SPR("Sprite : X = %d, Y = %d, attr = %d, no = %d\n", x, y, attr, no);
+		cgy *= 16;
 
 		// Sprite is completely outside our window, skip it
-		if (y >= Y2 || y + (cgy + 1) * 16 < Y1 || x >= screen_width || x + (cgx + 1) * 16 < 0) {
+		if (y >= Y2 || y + cgy + 16 <= Y1 || x >= screen_width || x + (cgx + 1) * 16 <= 0) {
 			continue;
 		}
 
-		cgy *= 16;
+		uint8_t *P = scr + (y * PCE_BAND_STRIDE) + x;
+		const uint16_t *C = vram + (e->no * 64);
 
-		uint8_t *P = screen_buffer + (y * XBUF_WIDTH) + x;
-		const uint16_t *C = vram + (no * 64);
-
-		for (int yy = 0; yy <= cgy; yy += 16, P += 16 * XBUF_WIDTH) {
+		for (int yy = 0; yy <= cgy; yy += 16, P += 16 * PCE_BAND_STRIDE) {
 			int top = y + yy;
 			int t = Y1 - top;
 			if (t < 0) {
@@ -340,13 +331,96 @@ draw_sprites(uint8_t *screen_buffer, int Y1, int Y2, int priority)
 				} else {
 					cell = C + yy * 8 + t;
 				}
-				uint8_t *row = P + t * XBUF_WIDTH;
+				uint8_t *row = P + t * PCE_BAND_STRIDE;
 				for (int j = 0; j <= cgx; j++) {
 					draw_sprite(row + (attr & H_FLIP ? cgx - j : j) * 16, cell + j * 64, height, attr);
 				}
 			}
 		}
 	}
+}
+
+uint8_t gfx_back;
+
+static void PCE_GFX_FAST
+draw_band(const render_job_t *j, int Y1, int Y2)
+{
+	const int width = MIN(j->screen_width, XBUF_WIDTH - 16);
+	const bool tiles = (j->control & 0x80) != 0, sprites = (j->control & 0x40) != 0;
+	const uint32_t back = (gfx_back = j->pal[0]) * 0x01010101u;
+	uint8_t *const buf = band_buf + BAND_LEFT - Y1 * PCE_BAND_STRIDE;
+	uint8_t *const scr = buf + (tiles ? j->scroll_x & 7 : 0);
+
+	if (!tiles) {
+		for (int y = Y1; y < Y2; y++)
+			memset(buf + y * PCE_BAND_STRIDE, back, width);
+		if (sprites)
+			draw_sprites(scr, Y1, Y2, 0, width);
+	} else {
+		static const uint8_t bg_w[4] = { 32, 64, 128, 128 };
+		const uint16_t *const vram = PCE.VRAM;
+		const unsigned map_w = bg_w[(j->mwr >> 4) & 3];		// Bits 5-4 select the width
+		const unsigned map_h = (j->mwr & 0x40) ? 64 : 32;	// Bit 6 selects the height
+		const int num_tiles = width / 8 + 1;
+		uint8_t behind[(XBUF_WIDTH - 16) / 8 + 1 + 8];
+		bool any = false;
+
+		for (int n = 0; n < 16; n++) {
+			const uint32_t *const p = (const uint32_t *)(const void *)(j->pal + n * 16);
+			uint32_t *const o = bg_pair_of[n];
+			if (p[0] != o[0] || p[1] != o[1] || p[2] != o[2] || p[3] != o[3]) {
+				o[0] = p[0]; o[1] = p[1]; o[2] = p[2]; o[3] = p[3];
+				bg_pair_make(n, j->pal + n * 16);
+			}
+		}
+
+		if (sprites && spr_count[0]) {
+			const spr_ent_t *e = &spr_list[0];
+			memset(behind, 0, sizeof(behind));
+			for (int count = spr_count[0]; count > 0; count--, e++) {
+				const int cells = (e->attr >> 12) & 3;
+				const int x = e->x + (int)(scr - buf), last = x + ((e->attr & 0x100) ? 31 : 15);
+				if (e->y < Y2 && e->y + ((cells | (cells >> 1)) + 1) * 16 > Y1 && e->x < width && last >= 0) {
+					any = true;
+					for (int c = x < 0 ? 0 : x >> 3; c <= last >> 3; c++)
+						behind[c] = 1;
+				}
+			}
+			if (any) {
+				for (int c = 0; c < num_tiles; c++) {
+					if (behind[c]) {
+						uint32_t *o = (uint32_t *)(void *)(buf + Y1 * PCE_BAND_STRIDE + c * 8);
+						for (int y = Y1; y < Y2; y++, o += PCE_BAND_STRIDE / 4)
+							o[0] = o[1] = back;
+					}
+				}
+				draw_sprites(scr, Y1, Y2, 0, width);
+			}
+		}
+
+		for (int line = Y1, y = Y1 + j->scroll_y; line < Y2;) {
+			const int offset = y & 7, h = MIN(8 - offset, Y2 - line);
+			const uint16_t *const map = vram + ((y >> 3) & (map_h - 1)) * map_w;
+			uint8_t *p = buf + line * PCE_BAND_STRIDE;
+			unsigned x = j->scroll_x / 8;
+			for (int n = 0; n < num_tiles; n++, x++, p += 8) {
+				const unsigned no = map[x & (map_w - 1)];
+				const uint8_t *const c = (const uint8_t *)(vram + (no & 0x7FF) * 16 + offset);
+				if (any && behind[n])
+					draw_tile_over(p, c, &j->pal[(no >> 8) & 0xF0], h);
+				else
+					draw_tile(p, c, bg_pair + (no >> 12) * 256, back, h);
+			}
+			line += h;
+			y += h;
+		}
+	}
+
+	// Draw regular sprites
+	if (sprites)
+		draw_sprites(scr, Y1, Y2, 1, width);
+
+	pce_band_done(scr, Y1, Y2, j->screen_width, j->fb_height);
 }
 
 
@@ -395,49 +469,11 @@ gfx_latch_context(int force)
    frame that started late (PCEngine.ino); the VDC state is updated the same way */
 int pce_render_skip = 0;
 
-static inline __attribute__((always_inline)) void
-render_range(const render_job_t *j, uint8_t *screen_buffer, int min_line, int max_line)
-{
-	// We must fill the region with color 0 first.
-	size_t screen_width = j->screen_width;
-	for (int y = min_line; y <= max_line; y++) {
-		memset(screen_buffer + (y * XBUF_WIDTH), j->pal[0], screen_width);
-	}
-
-	// Sprites with priority 0 are drawn behind the tiles
-	if (j->control & 0x40) {
-		draw_sprites(screen_buffer, min_line, max_line, 0);
-	}
-
-	// Draw the background tiles
-	if (j->control & 0x80) {
-		draw_tiles(screen_buffer, min_line, max_line, j->scroll_x, j->scroll_y);
-	}
-
-	// Draw regular sprites
-	if (j->control & 0x40) {
-		draw_sprites(screen_buffer, min_line, max_line, 1);
-	}
-}
-
-/* 2026-11-17 (GPLv3 section 5a) PCEngine for TTGO VGA32: the band buffer in internal RAM (2026-11-19: the only way
-   of drawing; the frame buffer in PSRAM, copied to the VGA lines one frame later, was removed).
-   PCE_BAND_LINES lines and the line after them (render_range clears it), with 16 bytes of scratch before and
-   after (tiles and sprites may start left of the line). A longer band is drawn in pieces of PCE_BAND_LINES. */
-#define PCE_BAND_LINES 24
-static uint8_t band_buf[16 + (PCE_BAND_LINES + 1) * XBUF_WIDTH + 16] __attribute__((aligned(4)));
-
 static void PCE_GFX_FAST
 render_job_exec(const render_job_t *j)
 {
-	for (int a = j->min_line; a < j->max_line; a += PCE_BAND_LINES) {
-		const int b = MIN(a + PCE_BAND_LINES, j->max_line);
-		uint8_t *screen_buffer = band_buf + 16 - a * XBUF_WIDTH;
-		framebuffer_top = band_buf;
-		framebuffer_bottom = band_buf + 16 + (b - a + 1) * XBUF_WIDTH;
-		render_range(j, screen_buffer, a, b);
-		pce_band_done(screen_buffer, a, b, j->screen_width, j->fb_height);
-	}
+	for (int a = j->min_line; a < j->max_line; a += BAND_LINES)
+		draw_band(j, a, MIN(a + BAND_LINES, j->max_line));
 }
 
 void
@@ -494,8 +530,14 @@ int
 gfx_init(void)
 {
 	for (int b = 0; b < 256; b++) {
-		plane_lut[b] = ((b & 0x88) >> 3) | ((b & 0x44) << 6) | ((b & 0x22) << 15) | ((b & 0x11) << 24);
+		uint32_t v = 0;
+		for (int i = 0; i < 8; i++)
+			v |= (uint32_t)((b >> (7 - i)) & 1) << (i * 4);
+		plane_lut[b] = v;
 	}
+	if (!bg_pair && !(bg_pair = pce_alloc(16 * 256 * sizeof(uint16_t), 1)))
+		return -1;
+	memset(bg_pair_of, 0, sizeof(bg_pair_of));
 	gfx_reset(true);
 	return 0;
 }

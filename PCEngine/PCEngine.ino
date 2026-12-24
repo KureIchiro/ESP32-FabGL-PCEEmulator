@@ -54,6 +54,16 @@
  *    パッドになる(Serial2)。2P はマルチタップに対応したゲームで使える
  *  ・起動メニューの Joystick: 使うコントローラを NONE / 1P / 2P / 1P+2P から選ぶ(既定 1P。ESP32 の NVS に保存し、
  *    すぐ効く)。使わないポートは読まないので、つないでいないピンが浮いて勝手に押されることがない
+ *  2026-12-22 速くした(絵・音・動きは同じ)。
+ *  ・6280(CPU): 命令のループを作り直した(h6280.c・h6280_fast.h)。プログラムを番地の計算なしに続けて読み、命令の
+ *    振り分けはアセンブラで書いた。垂直帰線などを待つだけのループは、結果が変わらない範囲で早送りする
+ *  ・背景の描画: 表を 1 回引くごとに 2 ドットずつ、VGA の色で描く。細かいスクロールは、画面へ写し始める位置で合わせる
+ *    (gfx.c)
+ *  ・バンクをまたぐブロック転送もまとめて写す(h6280.c の h6280_xfer)
+ *  ・VRAM は、描画のコアがまだ描いている帯を待ってから書き換える(gfx.h の gfx_vram_write)
+ *  ・絵が変わるところ: 横 352 ドットの画面で右端にはみ出したスプライトが、次のラインの左端に出なくなった(VGA には
+ *    中央の 320 ドットだけを出すので、見えない所)
+ *  2026-12-24 絵の高さが 240 ラインより低いソフトで、一時停止から再開したとき、画面の下に「PAUSED」の行が残っていたのを直した
  *
  * 【必要なファイル（SDカード）】
  *  /PCE/ROM の .pce : HuCARD の ROM(フォルダに分けてもよい)。起動メニューの ROM で選ぶ
@@ -248,6 +258,7 @@ static void showStatus(const char *msg);
 static volatile int stateReq = 0;
 static String romPath;
 static uint32_t statusUntil = 0;
+static int clearedH = -1;
 static char statusMsg[48];
 static void flashStatus(const char *msg, uint32_t ms) {
   snprintf(statusMsg, sizeof(statusMsg), "%s", msg);
@@ -298,6 +309,7 @@ static void updateKeyboard() {
           }
           showStatus("PAUSED  F12:RESUME  SHIFT+F12:RESET");
         } else {
+          clearedH = -1;
           isPaused = false;
           pce_sound_mute = false;
         }
@@ -695,7 +707,49 @@ static void vgaWaitVblank(int64_t frameStart) {
 static int shownW = 256, shownH = 224;
 static int nextW = 256, nextH = 224;
 
-static inline uint32_t swapHalves(uint32_t w) { return (w >> 16) | (w << 16); }
+static inline __attribute__((always_inline)) void copyDots(uint32_t *d, const uint8_t *s, int n) {
+  uint32_t a, b, c, t;
+  n >>= 1;
+  if (((uintptr_t)s & 3) == 0) {
+    asm volatile(
+      "ssai 16\n\t"
+      "loopnez %[n], 1f\n\t"
+      "l32i %[a], %[s], 0\n\t"
+      "l32i %[b], %[s], 4\n\t"
+      "addi %[s], %[s], 8\n\t"
+      "src  %[a], %[a], %[a]\n\t"
+      "src  %[b], %[b], %[b]\n\t"
+      "s32i %[a], %[d], 0\n\t"
+      "s32i %[b], %[d], 4\n\t"
+      "addi %[d], %[d], 8\n"
+      "1:"
+      : [d] "+&a"(d), [s] "+&a"(s), [a] "=&a"(a), [b] "=&a"(b) : [n] "a"(n) : "memory");
+  } else {
+    asm volatile(
+      "ssa8l %[s]\n\t"
+      "srli %[s], %[s], 2\n\t"
+      "slli %[s], %[s], 2\n\t"
+      "l32i %[a], %[s], 0\n\t"
+      "loopnez %[n], 1f\n\t"
+      "l32i %[b], %[s], 4\n\t"
+      "l32i %[c], %[s], 8\n\t"
+      "addi %[s], %[s], 8\n\t"
+      "src  %[t], %[b], %[a]\n\t"
+      "extui %[a], %[t], 16, 16\n\t"
+      "slli %[t], %[t], 16\n\t"
+      "or   %[t], %[t], %[a]\n\t"
+      "s32i %[t], %[d], 0\n\t"
+      "src  %[t], %[c], %[b]\n\t"
+      "extui %[a], %[t], 16, 16\n\t"
+      "slli %[t], %[t], 16\n\t"
+      "or   %[t], %[t], %[a]\n\t"
+      "s32i %[t], %[d], 4\n\t"
+      "mov  %[a], %[c]\n\t"
+      "addi %[d], %[d], 8\n"
+      "1:"
+      : [d] "+&a"(d), [s] "+&a"(s), [a] "=&a"(a), [b] "=&a"(b), [c] "=&a"(c), [t] "=&a"(t) : [n] "a"(n) : "memory");
+  }
+}
 
 static void IRAM_ATTR putRow(const uint8_t *srcLine, int r, int width, int height) {
   const int fbH = height > XBUF_HEIGHT ? XBUF_HEIGHT : height;
@@ -707,19 +761,17 @@ static void IRAM_ATTR putRow(const uint8_t *srcLine, int r, int width, int heigh
   uint32_t *d = (uint32_t *)vpRows[top + k];
   const int w = width > XBUF_WIDTH - 16 ? XBUF_WIDTH - 16 : width;
   if (w >= SCREEN_W) {
-    const uint32_t *s = (const uint32_t *)(srcLine + (w - SCREEN_W) / 2);
-    for (int i = 0; i < SCREEN_W / 4; i++) d[i] = swapHalves(s[i]);
+    copyDots(d, srcLine + (w - SCREEN_W) / 2, SCREEN_W / 4);
   } else {
     const int xofs = (SCREEN_W - w) / 2;
-    const uint32_t bw = pce_bg_pix() * 0x01010101u;
+    const uint32_t bw = gfx_back * 0x01010101u;
     for (int i = 0; i < xofs / 4; i++) { d[i] = bw; d[(SCREEN_W - xofs) / 4 + i] = bw; }
-    const uint32_t *s = (const uint32_t *)srcLine;
-    for (int i = 0; i < w / 4; i++) d[xofs / 4 + i] = swapHalves(s[i]);
+    copyDots(d + xofs / 4, srcLine, w / 4);
   }
 }
 
 extern "C" void IRAM_ATTR pce_band_done(const uint8_t *buf, int y0, int y1, int width, int height) {
-  for (int r = y0; r < y1; r++) putRow(buf + r * XBUF_WIDTH, r, width, height);
+  for (int r = y0; r < y1; r++) putRow(buf + r * PCE_BAND_STRIDE, r, width, height);
 }
 
 extern "C" void IRAM_ATTR pce_line_done(int scanline) {
@@ -738,7 +790,6 @@ static void clearOutside(int h) {
 
 #define PCE_FRAME_US 16683
 
-static int clearedH = -1;
 static void doStateRequest(int req) {
   const int slot = req & 0x0F;
   const bool save = (req & 0x80) != 0;
