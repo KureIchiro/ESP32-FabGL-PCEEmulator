@@ -70,7 +70,7 @@
  *
  * 【操作】
  *  キーボード: ↑↓←→ = 方向、Z = I、X = II、Space = SELECT、Enter = RUN(方向と I・II は MARK III 版と同じ)
- *  コントローラ(4 ボタン。Serial1 = 1P、GPIO34 の Serial2 = 2P): 方向、ボタン1 = I、ボタン2 = II、ボタン3 = SELECT(MODE)、ボタン4 = RUN(START)
+ *  コントローラ(Serial1 の 1 本で 1P・2P): 方向、C = I、B = II、MODE = SELECT、START = RUN(A は使わない)
  *  F12: 一時停止 / 再開。Shift+F12: リセット(ESP32 ごと。起動メニューに戻る)
  *  F9 / F10 / F11: ステートのスロット 2 / 1 / 0 を読み込む。Shift+F9 / F10 / F11: 保存
  *  起動メニュー(2026-12-07): ROM / Buttons(ボタンの配置) / Joystick(使うコントローラ) / SD(SD のピン) / Next(次に起動する機種。EmuLauncher を使うときだけ) / Run
@@ -157,11 +157,6 @@ static volatile bool isPaused = false;
 static volatile bool cpuStopped = false;
 static volatile bool frameReady = false;
 static uint8_t *vpRows[SCREEN_H];
-#ifndef JOY2_RX
-#define JOY2_RX 34
-#endif
-static volatile uint8_t joyBits = 0xFF;
-static volatile uint8_t joyBits2 = 0xFF;
 static uint8_t padMode = 1;
 static uint8_t padMenu = 1;
 static const char *const PAD_NAME[4] = { "NONE", "1P", "2P", "1P+2P" };
@@ -173,36 +168,48 @@ static void padStep(int dir) {
   const int s = (padMode + (dir < 0 ? 3 : 1)) % 4;
   if (emuSettingPut("pad", s)) padMode = (uint8_t)s;
 }
-static uint8_t joyRead(HardwareSerial &s, bool on, bool hold, uint8_t last) {
-  uint8_t j = hold ? last : 0xFF;
-  while (s.available() > 0) j = (uint8_t)s.read();
-  return on ? j : 0xFF;
-}
-static void updateJoystick(bool hold) {
-  joyBits = joyRead(Serial1, padMode & 1, hold, joyBits);
-#if JOY2_RX >= 0
-  joyBits2 = joyRead(Serial2, padMode & 2, hold, joyBits2);
+#ifndef PAD6_ACTIVE_LOW
+#define PAD6_ACTIVE_LOW 1
 #endif
+#define PAD6_TIMEOUT_MS 100
+static uint8_t pad6Bits[2][2];
+static uint32_t pad6At[2][2];
+static void pad6Put(uint8_t b) {
+  const int player = b >> 7, set = (b >> 6) & 1;
+  pad6Bits[player][set] = (uint8_t)((PAD6_ACTIVE_LOW ? ~b : b) & 0x3F);
+  pad6At[player][set] = millis();
+}
+static uint8_t pad6Get(int player, int set) {
+  return millis() - pad6At[player][set] < PAD6_TIMEOUT_MS ? pad6Bits[player][set] : 0;
+}
+static void updateJoystick() {
+  while (Serial1.available() > 0) pad6Put((uint8_t)Serial1.read());
 }
 
 static int joyMenuPoll() {
-  static uint8_t state = 0xFF, last = 0xFF, cand = 0xFF;
+  static uint8_t state = 0xFF, last = 0xFF;
   static uint32_t lastRx = 0, repeatAt = 0;
+  static uint8_t prevByte[4], setBits[2] = { 0, 0 };
   uint32_t now = millis();
-  HardwareSerial *port = (padMenu & 1) ? &Serial1 : (JOY2_RX >= 0 && (padMenu & 2)) ? &Serial2 : nullptr;
-  while (port && port->available() > 0) {
-    const uint8_t b = (uint8_t)port->read();
-    if (b == cand) state = b;
-    cand = b;
+  const int player = (padMenu & 1) ? 0 : 1;
+  while (padMenu && Serial1.available() > 0) {
+    const uint8_t r = (uint8_t)Serial1.read();
+    const int slot = r >> 6;
+    const bool same = r == prevByte[slot];  // 同じ値が 2 回続いたら採る
+    prevByte[slot] = r;
+    if (!same || (r >> 7) != player) continue;
+    setBits[slot & 1] = (uint8_t)((PAD6_ACTIVE_LOW ? ~r : r) & 0x3F);
     lastRx = now;
+    const uint8_t s0 = setBits[0], s1 = setBits[1];
+    state = (uint8_t)~((s0 & 0x0F) | ((s1 & 0x07) << 4) | ((s0 & 0x10) << 3));
   }
-  if (now - lastRx > 500) state = cand = 0xFF;
+  if (now - lastRx > 500) { setBits[0] = setBits[1] = 0; state = 0xFF; }
   uint8_t pressed = (uint8_t)~state, prev = (uint8_t)~last;
   uint8_t edge = pressed & ~prev;
   last = state;
-  if (edge & 0x90) return 'A';
+  if (edge & 0xC0) return 'A';
   if (edge & 0x20) return 'B';
-  if (edge & 0x40) return 'C';
+  if (edge & 0x10) return 'C';
   for (int i = 0; i < 2; i++) {
     if (!(pressed & (1 << i))) continue;
     if (edge & (1 << i)) { repeatAt = now + 400; return i ? 'D' : 'U'; }
@@ -318,24 +325,22 @@ static void updateKeyboard() {
   }
 }
 
-static uint8_t joyToPad(uint8_t raw) {
-  const uint8_t j = (uint8_t)~raw;
-  uint8_t p = 0;
-  if (j & 0x01) p |= JOY_UP;
-  if (j & 0x02) p |= JOY_DOWN;
-  if (j & 0x04) p |= JOY_LEFT;
-  if (j & 0x08) p |= JOY_RIGHT;
-  if (j & 0x10) p |= padSwap ? JOY_B : JOY_A;
-  if (j & 0x20) p |= padSwap ? JOY_A : JOY_B;
-  if (j & 0x40) p |= JOY_SELECT;
-  if (j & 0x80) p |= JOY_RUN;
+static uint8_t joyToPad(int player) {
+  uint8_t s0 = 0, s1 = 0, p = 0;
+  if (padMode & (1 << player)) { s0 = pad6Get(player, 0); s1 = pad6Get(player, 1); }
+  if (s0 & 0x01) p |= JOY_UP;
+  if (s0 & 0x02) p |= JOY_DOWN;
+  if (s0 & 0x04) p |= JOY_LEFT;
+  if (s0 & 0x08) p |= JOY_RIGHT;
+  if (s0 & 0x10) p |= JOY_RUN;                      // START
+  if (s1 & 0x04) p |= padSwap ? JOY_B : JOY_A;      // C = I
+  if (s1 & 0x02) p |= padSwap ? JOY_A : JOY_B;      // B = II
+  if (s0 & 0x20) p |= JOY_SELECT;                   // MODE
   return p;
 }
 static void updatePad() {
-  pce_pad = kbdPad | joyToPad(joyBits);
-#if JOY2_RX >= 0
-  pce_pad2 = joyToPad(joyBits2);
-#endif
+  pce_pad = kbdPad | joyToPad(0);
+  pce_pad2 = joyToPad(1);
 }
 
 static void showStatus(const char *msg) {
@@ -431,7 +436,7 @@ static String selectRom(const String &current) {
         canvas->clear();
         canvas->setPenColor(fabgl::Color::White);
         canvas->drawText(8, 4, "PC ENGINE  SELECT A ROM");
-        canvas->drawText(8, 12, "ENTER:OK  ESC:BACK  (JOY: 1=OK 2=BACK)");
+        canvas->drawText(8, 12, "ENTER:OK  ESC:BACK  (JOY: O=OK X=BACK)");
         String shown = path + "/";
         if (shown.length() > 38) shown = "..." + shown.substring(shown.length() - 35);
         canvas->setPenColor(fabgl::Color::Cyan);
@@ -840,7 +845,7 @@ void cpuTask(void *pvParameters) {
     int64_t frameStart = esp_timer_get_time();
     if (dbgFrameCnt == 0) dbgWinStart = frameStart;
 #endif
-    updateJoystick(prevNoWait);
+    updateJoystick();
     prevNoWait = noWait;
     updatePad();
 
@@ -935,9 +940,6 @@ void setup() {
   PS2Controller.keyboard()->begin(GPIO_NUM_33, GPIO_NUM_32, false, false);
   PS2Controller.keyboard()->setLEDs(false, false, false);
   Serial1.begin(115200, SERIAL_8N1, 39, -1);
-#if JOY2_RX >= 0
-  Serial2.begin(115200, SERIAL_8N1, JOY2_RX, -1);
-#endif
 
   DisplayController.begin();
   DisplayController.setResolution(QVGA_320x240_60Hz);
