@@ -38,9 +38,9 @@ Like the other emulators in this collection, this sketch as a whole is distribut
 | SELECT | Space | Button 3 |
 | RUN | Enter | Button 4 |
 
-- The controller adapter must be in its 1-controller 4-button mode. Player 2: connect a second adapter (also in 4-button mode) to GPIO34; it works in games that support the multitap. Choose the adapters in use with the boot menu item `Joystick` (NONE / 1P / 2P / 1P+2P, default 1P; kept in the ESP32 and used at once). Set it to 1P+2P to use player 2. A port that is not in use is not read, so an unconnected (floating) pin cannot press buttons. From the next start, the controller that operates the boot menu and the ROM list follows this setting too (NONE = keyboard only).
-- Controllers connected to a PC (USB / Bluetooth) also work: use PadToSerial, the PC app of this collection, in its 1-player 4-button mode, and connect the TX of a 3.3 V USB-serial adapter to GPIO39 (player 2: the TX of a second adapter to GPIO34).
-- Bluetooth controllers also work without a PC: write PadToSerialESP32, also part of this collection, to a separate ESP32 board, use its 1-player 4-button mode, and connect its GPIO25 to GPIO39 (player 2: GPIO26 to GPIO34) and GND to GND.
+- Both players come through one adapter on GPIO39 in the MD/PCE/SNES format: 2 bytes for 1P, then 2 bytes for 2P. The `Joystick` boot menu item chooses the players to use (NONE / 1P / 2P / 1P+2P, default 1P). Player 2 works in games that support the multitap. This setting is kept in ESP32 NVS and used from the next start too (NONE = keyboard only).
+- Controllers connected to a PC (USB / Bluetooth) also work: use PadToSerial, the PC app of this collection, in **MD/PCE/SNES (2 players)** mode, and connect the TX of a 3.3 V USB-serial adapter to GPIO39.
+- Bluetooth controllers also work without a PC: write PadToSerialESP32, also part of this collection, to a separate ESP32 board, select **MD/PCE/SNES (2 players)**, and connect GPIO25 to GPIO39 and GND to GND.
 - **F12**: pause / resume. **Shift + F12**: reset (back to the boot menu).
 - **F9 / F10 / F11**: load state slot 2 / 1 / 0. **Shift + F9 / F10 / F11**: save.
 - **Boot menu**: ROM (opens the ROM list), Buttons (I II / II I), Joystick (controllers in use), SD (SD card pins), Next (machine to start next, EmuLauncher only: Left/Right = choose, Enter = decide), Run. Up/Down = select, Enter = change / run (controller: up/down, left/right, button 1 or 4 = Enter).
@@ -92,9 +92,9 @@ LILYGO TTGO VGA32(ESP32 + FabGL)用の PC エンジン(HuCARD)のエミュレー
 | SELECT | Space | ボタン 3 |
 | RUN | Enter | ボタン 4 |
 
-- コントローラのアダプタは 1 コン 4 ボタンのモードにしてください。2P は、2 台目のアダプタ(これも 4 ボタンのモード)を GPIO34 につなぎます(マルチタップに対応したゲームで使えます)。使うアダプタは起動メニューの「Joystick」で選びます(NONE / 1P / 2P / 1P+2P。既定は 1P。ESP32 に保存し、すぐ効きます)。2P を使うときは 1P+2P にしてください。使わないポートは読まないので、つないでいないピンが浮いてボタンが勝手に押されることはありません。起動メニューと ROM の一覧を操作するコントローラも、次の起動からこの設定に従います(NONE ならキーボードだけ)。
-- PC につないだコントローラ(USB・Bluetooth)も使えます。このシリーズの PC 用アプリ PadToSerial を「1 人・4 ボタン」で使い、3.3V の USB シリアル変換の TX を GPIO39 に、2P は 2 つ目の USB シリアル変換の TX を GPIO34 につなぎます。
-- PC がなくても、Bluetooth のコントローラを使えます。このシリーズの PadToSerialESP32 を別の ESP32 ボードに書き込んで「1人4ボタン」で使い、その GPIO25 を GPIO39 に(2P は GPIO26 を GPIO34 に)、GND を GND につなぎます。
+- 1P・2P は GPIO39 につないだアダプタから受けます。MD/PCE/SNES形式では、1Pの2バイト、続けて2Pの2バイトを送ります。使うコントローラは起動メニューの「Joystick」で選びます(NONE / 1P / 2P / 1P+2P。既定は 1P。ESP32 に保存し、次の起動からも使います)。2Pはマルチタップに対応したゲームで使えます。NONE ならキーボードだけです。
+- PC につないだコントローラ(USB・Bluetooth)も使えます。このシリーズの PC 用アプリ PadToSerial を「MD/PCE/SNES（2人）」にして、3.3V の USB シリアル変換の TX を GPIO39 につなぎます。
+- PC がなくても、Bluetooth のコントローラを使えます。このシリーズの PadToSerialESP32 を別の ESP32 ボードに書き込んで「MD/PCE/SNES（2人）」にし、その GPIO25 を GPIO39 に、GND を GND につなぎます。
 - **F12**: 一時停止 / 再開。**Shift + F12**: リセット(起動メニューに戻る)。
 - **F9 / F10 / F11**: ステートのスロット 2 / 1 / 0 を読み込む。**Shift + F9 / F10 / F11**: 保存。
 - **起動メニュー**: ROM（ROM の一覧を開く）、Buttons（ボタンの配置 I II / II I）、Joystick（使うコントローラ）、SD（SD カードのピン）、Next（次に起動する機種。EmuLauncher を使うときだけ。←→ で選び Enter で決める）、Run。↑↓ = 選択、Enter = 変更 / 実行(コントローラは上下・左右、ボタン 1 か 4 = Enter)。
